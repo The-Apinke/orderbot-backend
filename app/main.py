@@ -1,10 +1,11 @@
+import json
 import os
 
 from dotenv import load_dotenv
 from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
-from slowapi import Limiter, _rate_limit_exceeded_handler
+from slowapi import Limiter, _rate_limit_exceeded_handler as _slowapi_429
 from slowapi.errors import RateLimitExceeded
 
 from app.client_ip import client_ip
@@ -24,9 +25,40 @@ from app.routes import router
 from app.audit_routes import router as audit_router
 from app.database import supabase
 
-app = FastAPI(title="OrderBot API", version="1.0.0")
+# The interactive API explorer (/docs, /redoc, /openapi.json) is off in
+# production: every endpoint is protected either way, but there's no reason
+# to hand visitors a map and a "try it" button. Set ENABLE_API_DOCS=1 in
+# your local .env to get it back while developing.
+_docs = os.getenv("ENABLE_API_DOCS") == "1"
+app = FastAPI(
+    title="OrderBot API",
+    version="1.0.0",
+    docs_url="/docs" if _docs else None,
+    redoc_url="/redoc" if _docs else None,
+    openapi_url="/openapi.json" if _docs else None,
+)
 app.state.limiter = limiter
-app.add_exception_handler(RateLimitExceeded, _rate_limit_exceeded_handler)
+def rate_limit_exceeded(request: Request, exc: RateLimitExceeded):
+    """slowapi's 429 plus a human `detail` the frontend can show as-is.
+    A per-day limit is the site-wide RuleCheck cap: nothing the visitor
+    did, so the message says so instead of blaming them."""
+    response = _slowapi_429(request, exc)
+    if "day" in str(exc.detail):
+        detail = "RuleCheck has reached today's demo limit. Please come back tomorrow."
+    elif request.url.path.startswith("/audit"):
+        detail = "Audit limit reached (3 per hour per visitor). Please try again later."
+    else:
+        detail = "Too many requests. Please wait a moment and try again."
+    body = json.loads(response.body)
+    body["detail"] = detail
+    new = JSONResponse(body, status_code=429)
+    for k, v in response.headers.items():
+        if k.lower().startswith(("x-ratelimit", "retry-after")):
+            new.headers[k] = v
+    return new
+
+
+app.add_exception_handler(RateLimitExceeded, rate_limit_exceeded)
 
 def _allowed_origins() -> list[str]:
     """ALLOWED_ORIGINS: comma-separated sites allowed to call this API from

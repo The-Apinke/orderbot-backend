@@ -1,0 +1,30 @@
+# Keeps the Render free-tier backend from sleeping (it sleeps after 15
+# idle minutes, then takes ~70s to answer). Pinging /menu also queries
+# Supabase, so the database never looks inactive either.
+#
+# Free on a public repo. GitHub may run schedules a few minutes late, and
+# disables them after 60 days with no commits to the repo: it emails a
+# warning first, and one click on the Actions tab turns it back on.
+name: Keep backend awake
+
+on:
+  schedule:
+    # Every 10 minutes, offset from :00 when GitHub's scheduler is busiest.
+    - cron: "7-59/10 * * * *"
+  workflow_dispatch: {}   # "Run workflow" button for a manual test
+
+jobs:
+  ping:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Ping the menu endpoint
+        run: |
+          for attempt in 1 2 3; do
+            code=$(curl -s -o /dev/null -w "%{http_code}" -m 100 https://orderbot-backend.onrender.com/menu || true)
+            echo "attempt $attempt: HTTP $code"
+            [ "$code" = "200" ] && exit 0
+            sleep 15
+          done
+          echo "Backend did not answer with 200 after 3 attempts"
+          exit 1

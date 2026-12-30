@@ -141,6 +141,23 @@ def has_packaging_instructions(message: str) -> bool:
     return any(kw in message_lower for kw in PACKAGING_KEYWORDS)
 
 
+def build_inventory_payload(message: str) -> dict:
+    """Assemble the inventory-extraction request body. Sends nothing."""
+    return {
+        "model": "claude-haiku-4-5-20251001",
+        "max_tokens": 200,
+        "messages": [{
+            "role": "user",
+            "content": (
+                "Extract every food item and quantity from this order message. "
+                "Return ONLY a valid JSON object like {\"Beef Suya\": 2, \"Chicken Suya\": 10}. "
+                "No explanation, no extra text — just the JSON.\n\n"
+                f"Order: {message}"
+            )
+        }],
+    }
+
+
 def extract_order_inventory(message: str, trace_id: str = None) -> dict:
     """Focused call to extract ordered items and quantities as JSON.
 
@@ -156,19 +173,7 @@ def extract_order_inventory(message: str, trace_id: str = None) -> dict:
         model="claude-haiku-4-5-20251001",
         input=redact_phone_numbers(message),
     ) as gen:
-        response = client.messages.create(
-            model="claude-haiku-4-5-20251001",
-            max_tokens=200,
-            messages=[{
-                "role": "user",
-                "content": (
-                    "Extract every food item and quantity from this order message. "
-                    "Return ONLY a valid JSON object like {\"Beef Suya\": 2, \"Chicken Suya\": 10}. "
-                    "No explanation, no extra text — just the JSON.\n\n"
-                    f"Order: {message}"
-                )
-            }]
-        )
+        response = client.messages.create(**build_inventory_payload(message))
         usage = {"input": response.usage.input_tokens, "output": response.usage.output_tokens}
         try:
             text = response.content[0].text.strip()
@@ -203,7 +208,12 @@ def check_inventory_vs_response(inventory: dict, response_text: str) -> dict:
     return unassigned
 
 
-def get_streaming_response(messages: list, menu: dict):
+def build_chat_payload(messages: list, menu: dict) -> dict:
+    """Assemble the request body and send nothing.
+
+    Separate from get_streaming_response so the payload can be inspected,
+    token-counted, hashed and tested without spending an API call.
+    """
     # Format menu into readable text for Claude, with sequential numbers matching the UI
     menu_text = "Here is today's menu (customers may refer to items by their number, e.g. 'no4' or '#4' means item 4):\n\n"
     counter = 1
@@ -217,11 +227,15 @@ def get_streaming_response(messages: list, menu: dict):
             counter += 1
         menu_text += "\n"
 
-    full_system = SYSTEM_PROMPT + "\n\n" + menu_text
+    return {
+        "model": "claude-haiku-4-5-20251001",
+        "max_tokens": 600,
+        "system": SYSTEM_PROMPT + "\n\n" + menu_text,
+        "messages": messages,
+    }
 
-    return client.messages.stream(
-        model="claude-haiku-4-5-20251001",
-        max_tokens=600,
-        system=full_system,
-        messages=messages
-    )
+
+def get_streaming_response(messages: list, menu: dict):
+    payload = build_chat_payload(messages, menu)
+
+    return client.messages.stream(**payload)

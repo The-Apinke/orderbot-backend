@@ -1,42 +1,50 @@
-from fastapi import APIRouter, UploadFile, File, Request, Depends
-from pydantic import BaseModel, field_validator
+from fastapi import APIRouter, UploadFile, File, Request, Depends, HTTPException
+from pydantic import BaseModel
 from app.database import supabase
 from app.agent import (
     get_streaming_response, has_packaging_instructions, extract_order_inventory,
     check_inventory_vs_response, PACKAGING_KEYWORDS,
 )
 from app.auth import admin_required
-from fastapi.responses import StreamingResponse
-from app.main import limiter
+from fastapi.responses import StreamingResponse, JSONResponse
+from app.main import limiter, MAX_AUDIO_BYTES
 from app.tracing import langfuse
 from app.redact import redact_phone_numbers
+from app.orders import (
+    OrderValidationError, build_order, claimed_total, classify_nigerian_phone,
+    extract_order_block,
+)
+from app.history import (
+    HistoryError, check_limits, sign_history, strip_fake_notes, verify_history,
+)
 import json
 import os
 import io
 import re
 from datetime import datetime, timezone
+from typing import Literal
 from openai import OpenAI
 
 def validate_phones_in_message(message: str) -> str:
-    """Find phone numbers in message and append an authoritative validation note."""
+    """Find phone numbers in message and append an authoritative validation note.
+
+    Uses the same classify_nigerian_phone as order creation, so chat can
+    never accept a number that /orders would then reject.
+    """
     matches = re.findall(r'\+?\d{7,13}', message)
     if not matches:
         return message
     notes = []
     for m in matches:
-        digits = re.sub(r'\D', '', m)
-        # International format: +234XXXXXXXXXX (13 digits)
-        if len(digits) == 13 and digits.startswith('234'):
-            local = '0' + digits[3:]
+        kind, local = classify_nigerian_phone(m)
+        if kind == "international":
             notes.append(f"[SYSTEM VALIDATION: '{m}' is a valid Nigerian number in international format (local: {local}). Accept it.]")
-        # Standard Nigerian mobile: 11 digits starting with 0
-        elif len(digits) == 11 and digits.startswith('0'):
+        elif kind == "mobile":
             notes.append(f"[SYSTEM VALIDATION: '{m}' = 11 digits → VALID Nigerian mobile number. Accept it.]")
-        # Nigerian landline: 7-10 digits starting with 01, 02, 03, 04
-        elif 7 <= len(digits) <= 10 and re.match(r'^0[1-4]', digits):
+        elif kind == "landline":
             notes.append(f"[SYSTEM VALIDATION: '{m}' is a valid Nigerian landline number. Accept it.]")
         else:
-            notes.append(f"[SYSTEM VALIDATION: '{m}' = {len(digits)} digits → INVALID Nigerian number. Ask customer to re-enter.]")
+            notes.append(f"[SYSTEM VALIDATION: '{m}' = {len(local)} digits → INVALID Nigerian number. Ask customer to re-enter.]")
     return message + "\n\n" + " ".join(notes)
 
 def get_openai_client():
@@ -47,42 +55,67 @@ def get_openai_client():
 
 router = APIRouter()
 
+CUSTOMER_ERROR_MESSAGE = "Sorry, something went wrong on our side. Please try that again in a moment."
+
 class ChatRequest(BaseModel):
     session_id: str
     message: str
     conversation_history: list = []
+    # The server's signature on conversation_history, from the last reply.
+    history_sig: str | None = None
+
+def fetch_menu_rows() -> list:
+    """Available menu rows straight from the database: the only source of prices."""
+    return supabase.table("menu_items").select("*").eq("available", True).execute().data
+
+
+def group_menu(rows: list, include_id: bool = True) -> dict:
+    menu = {}
+    for item in rows:
+        entry = {
+            "name": item["name"],
+            "description": item["description"],
+            "price": item["price"],
+        }
+        if include_id:
+            entry = {"id": item["id"], **entry}
+        menu.setdefault(item["category"], []).append(entry)
+    return menu
+
 
 @router.get("/menu")
 def get_menu():
-    response = supabase.table("menu_items").select("*").eq("available", True).execute()
-    
-    menu = {}
-    for item in response.data:
-        category = item["category"]
-        if category not in menu:
-            menu[category] = []
-        menu[category].append({
-            "id": item["id"],
-            "name": item["name"],
-            "description": item["description"],
-            "price": item["price"]
-        })
-    
-    return {"menu": menu}
+    return {"menu": group_menu(fetch_menu_rows())}
 
 @router.get("/chat/welcome")
 def welcome():
     return {"message": "Welcome — I'm Soji. Tell me what you want and how you want it. Or tap something from the menu below to get started."}
 
 @router.post("/chat/transcribe")
-async def transcribe(audio: UploadFile = File(...)):
-    contents = await audio.read()
+@limiter.limit("6/minute")
+async def transcribe(request: Request, audio: UploadFile = File(...)):
+    content_type = (audio.content_type or "").split(";")[0].strip().lower()
+    if not (content_type.startswith("audio/") or content_type == "video/webm"):
+        raise HTTPException(status_code=415, detail="Please send an audio recording.")
+
+    # Second size check on the actual bytes, in case Content-Length lied.
+    contents = await audio.read(MAX_AUDIO_BYTES + 1)
+    if len(contents) > MAX_AUDIO_BYTES:
+        raise HTTPException(status_code=413, detail="That voice note is too long. Please keep it under a minute or two.")
+    if not contents:
+        raise HTTPException(status_code=400, detail="The recording was empty.")
+
     audio_file = io.BytesIO(contents)
     audio_file.name = audio.filename or "audio.webm"
-    transcript = get_openai_client().audio.transcriptions.create(
-        model="whisper-1",
-        file=audio_file,
-    )
+    try:
+        transcript = get_openai_client().audio.transcriptions.create(
+            model="whisper-1",
+            file=audio_file,
+        )
+    except Exception as e:
+        # Log the detail, show the customer something human.
+        print(f"[transcribe failed] {type(e).__name__}: {e}")
+        raise HTTPException(status_code=502, detail="Couldn't understand the recording. Please try again or type your order.")
     return {"transcript": transcript.text}
 
 @router.post("/chat")
@@ -92,6 +125,16 @@ async def chat(request: Request, chat_request: ChatRequest):
     # message in, one reply out, with everything that happened in between.
     trace_id = langfuse.create_trace_id()
 
+    # Checked before anything costs money: no menu fetch, no model call.
+    try:
+        history = verify_history(chat_request.conversation_history, chat_request.history_sig)
+        customer_message = strip_fake_notes(chat_request.message)
+        if not customer_message:
+            raise HistoryError("Please type a message.")
+        check_limits(history, customer_message)
+    except HistoryError as e:
+        return JSONResponse(status_code=400, content={"detail": str(e)})
+
     try:
         # --- Span 1: menu fetch ---------------------------------------
         with langfuse.start_as_current_observation(
@@ -100,22 +143,14 @@ async def chat(request: Request, chat_request: ChatRequest):
             as_type="span",
             metadata={"session_id": chat_request.session_id, "table": "menu_items"},
         ) as menu_span:
-            menu_response = supabase.table("menu_items").select("*").eq("available", True).execute()
-
-            menu = {}
-            for item in menu_response.data:
-                category = item["category"]
-                if category not in menu:
-                    menu[category] = []
-                menu[category].append({
-                    "name": item["name"],
-                    "description": item["description"],
-                    "price": item["price"]
-                })
+            menu_rows = fetch_menu_rows()
+            # Same shape the prompt has always had: no ids, so the system
+            # prompt bytes (and any future cache prefix) stay unchanged.
+            menu = group_menu(menu_rows, include_id=False)
             menu_span.update(output={"item_count": sum(len(v) for v in menu.values())})
 
-        validated_message = validate_phones_in_message(chat_request.message)
-        messages = chat_request.conversation_history + [
+        validated_message = validate_phones_in_message(customer_message)
+        messages = history + [
             {"role": "user", "content": validated_message}
         ]
 
@@ -133,7 +168,7 @@ async def chat(request: Request, chat_request: ChatRequest):
                     as_type="span",
                 ) as gate_span:
                     matched_keyword = next(
-                        (kw for kw in PACKAGING_KEYWORDS if kw in chat_request.message.lower()),
+                        (kw for kw in PACKAGING_KEYWORDS if kw in customer_message.lower()),
                         None
                     )
                     gate_matched = matched_keyword is not None
@@ -145,7 +180,7 @@ async def chat(request: Request, chat_request: ChatRequest):
                 # --- Span 3 (conditional): inventory_extraction, wired in agent.py ---
                 inventory = {}
                 if gate_matched:
-                    inventory = extract_order_inventory(chat_request.message, trace_id=trace_id)
+                    inventory = extract_order_inventory(customer_message, trace_id=trace_id)
 
                 # --- Span 4: the main chat completion --------------------
                 # input/output on the generation itself are the canonical
@@ -213,13 +248,71 @@ async def chat(request: Request, chat_request: ChatRequest):
                         else:
                             recount_span.update(output={"unassigned_found": False, "correction_injected": False})
 
+                # --- Span 6 (conditional): server-side order creation -----
+                # The model's ORDER_CONFIRMED block is a REQUEST, not a
+                # record. Names are matched to the menu, prices come from
+                # the database, the total is recomputed here. The model's
+                # own prices and total are discarded (its total is only
+                # logged, so arithmetic drift is visible in Langfuse).
+                order_event = None
+                try:
+                    order_payload = extract_order_block(full_reply)
+                except OrderValidationError as e:
+                    order_payload, order_error = None, str(e)
+                else:
+                    order_error = None
+
+                if order_payload is not None or order_error:
+                    with langfuse.start_as_current_observation(
+                        trace_context={"trace_id": trace_id},
+                        name="order_creation",
+                        as_type="span",
+                    ) as order_span:
+                        try:
+                            if order_error:
+                                raise OrderValidationError(order_error)
+                            record = build_order(order_payload, menu_rows)
+                            inserted = supabase.table("orders").insert(record).execute()
+                            model_total = claimed_total(order_payload)
+                            order_event = {
+                                "order_id": inserted.data[0]["id"],
+                                "customer_name": record["customer_name"],
+                                "customer_phone": record["customer_phone"],
+                                "total_price": record["total_price"],
+                                "items": record["items"],
+                            }
+                            order_span.update(output={
+                                "created": True,
+                                "server_total": record["total_price"],
+                                "model_total": model_total,
+                                "total_drift": (record["total_price"] - model_total) if model_total is not None else None,
+                            })
+                        except OrderValidationError as e:
+                            notice = (
+                                f"\n\nSorry, I couldn't place that order yet. {e} "
+                                "Let's fix that and I'll confirm again."
+                            )
+                            order_span.update(output={"created": False, "reason": str(e)}, level="WARNING")
+                            langfuse.create_event(
+                                name="order_rejection_text_injected",
+                                output=notice,
+                                metadata={"note": "written by Python, never generated by the model"},
+                            )
+                            yield f"data: {json.dumps({'token': notice})}\n\n"
+                            full_reply += notice
+
                 updated_history = messages + [{"role": "assistant", "content": full_reply}]
-                yield f"data: {json.dumps({'done': True, 'conversation_history': updated_history})}\n\n"
+                if order_event:
+                    yield f"data: {json.dumps({'order': order_event})}\n\n"
+                yield f"data: {json.dumps({'done': True, 'conversation_history': updated_history, 'history_sig': sign_history(updated_history)})}\n\n"
             except Exception as e:
+                # Full detail goes to the server log and the trace; the
+                # customer gets a human sentence, never a stack or key name.
                 print(f"ERROR in generate: {e}")
                 import traceback
                 traceback.print_exc()
-                yield f"data: {json.dumps({'token': f'Error: {str(e)}'})}\n\n"
+                langfuse.create_event(name="chat_error", output={"type": type(e).__name__}, level="ERROR")
+                yield f"data: {json.dumps({'token': CUSTOMER_ERROR_MESSAGE})}\n\n"
             finally:
                 # Flush now rather than waiting on the background batch —
                 # so a trace is visible in Langfuse right after one message.
@@ -230,58 +323,34 @@ async def chat(request: Request, chat_request: ChatRequest):
         print(f"ERROR in chat: {e}")
         import traceback
         traceback.print_exc()
-        return {"error": str(e)}
+        return JSONResponse(status_code=503, content={"detail": CUSTOMER_ERROR_MESSAGE})
 
 class OrderRequest(BaseModel):
+    """What the cart may send. Any price or total_price field in the body
+    is ignored (pydantic drops unknown fields), so an older frontend that
+    still sends them keeps working, but cannot set what an order costs."""
     customer_name: str
     customer_phone: str
     items: list
-    total_price: float
     notes: str = ""
 
-    @field_validator('customer_name')
-    @classmethod
-    def name_must_not_be_empty(cls, v):
-        if not v.strip():
-            raise ValueError('Customer name cannot be empty')
-        return v.strip()
-
-    @field_validator('customer_phone')
-    @classmethod
-    def phone_must_be_valid(cls, v):
-        digits = ''.join(filter(str.isdigit, v))
-        if len(digits) < 11:
-            raise ValueError('Phone number must have at least 11 digits')
-        return v.strip()
-
-    @field_validator('total_price')
-    @classmethod
-    def price_must_be_positive(cls, v):
-        if v <= 0:
-            raise ValueError('Total price must be greater than zero')
-        return v
-
-    @field_validator('items')
-    @classmethod
-    def items_must_not_be_empty(cls, v):
-        if not v:
-            raise ValueError('Order must have at least one item')
-        return v
 
 @router.post("/orders")
-def create_order(order: OrderRequest):
-    response = supabase.table("orders").insert({
-        "customer_name": order.customer_name,
-        "customer_phone": order.customer_phone,
-        "items": order.items,
-        "total_price": order.total_price,
-        "status": "pending",
-        "notes": order.notes
-    }).execute()
+@limiter.limit("5/minute")
+def create_order(request: Request, order: OrderRequest):
+    try:
+        record = build_order(order.model_dump(), fetch_menu_rows())
+    except OrderValidationError as e:
+        raise HTTPException(status_code=422, detail=str(e))
 
+    response = supabase.table("orders").insert(record).execute()
     return {
         "message": "Order placed successfully!",
-        "order_id": response.data[0]["id"]
+        "order_id": response.data[0]["id"],
+        "customer_name": record["customer_name"],
+        "customer_phone": record["customer_phone"],
+        "total_price": record["total_price"],
+        "items": record["items"],
     }
 
 @router.get("/orders", dependencies=[Depends(admin_required)])
@@ -290,12 +359,15 @@ def get_orders():
     return {"orders": response.data}
 
 class OrderStatusUpdate(BaseModel):
-    status: str
+    # The three statuses the dashboard offers. Anything else is a 422.
+    status: Literal["pending", "confirmed", "fulfilled"]
 
 @router.patch("/orders/{order_id}", dependencies=[Depends(admin_required)])
 def update_order_status(order_id: str, update: OrderStatusUpdate):
     response = supabase.table("orders").update({
         "status": update.status
     }).eq("id", order_id).execute()
-    
-    return {"message": "Order status updated"}
+
+    if not response.data:
+        raise HTTPException(status_code=404, detail="Order not found")
+    return {"message": "Order status updated", "status": update.status}

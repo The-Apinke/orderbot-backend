@@ -4,6 +4,8 @@ from fastapi.responses import StreamingResponse
 from pydantic import BaseModel
 from app.auditor import extract_rules, generate_adversarial, stream_test_response, judge_response
 from app.auth import admin_required
+from app.client_ip import client_ip
+from fastapi import Request
 
 router = APIRouter(prefix="/audit", tags=["audit"])
 
@@ -74,6 +76,22 @@ async def audit(request: AuditRequest):
             "Connection": "keep-alive",
         }
     )
+
+
+@router.get("/client-ip", dependencies=[Depends(admin_required)])
+def client_ip_diagnostic(request: Request):
+    """Admin-only: shows what the proxy sends, so TRUSTED_PROXY_HOPS can be
+    checked against reality after deploying instead of assumed."""
+    return {
+        "rate_limit_key": client_ip(request),
+        "x_forwarded_for": request.headers.get("x-forwarded-for"),
+        "socket_peer": request.client.host if request.client else None,
+        "other_ip_headers": {
+            h: request.headers.get(h)
+            for h in ("true-client-ip", "cf-connecting-ip", "x-real-ip", "forwarded")
+            if request.headers.get(h)
+        },
+    }
 
 
 @router.get("/health")

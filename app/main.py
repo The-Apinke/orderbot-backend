@@ -1,10 +1,24 @@
-from fastapi import FastAPI
+import os
+
+from dotenv import load_dotenv
+from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
 from slowapi import Limiter, _rate_limit_exceeded_handler
-from slowapi.util import get_remote_address
 from slowapi.errors import RateLimitExceeded
 
-limiter = Limiter(key_func=get_remote_address)
+from app.client_ip import client_ip
+
+load_dotenv()
+
+# Keyed on the real customer address behind Render's proxy, not the
+# proxy's own address (which would put every customer in one bucket).
+limiter = Limiter(key_func=client_ip)
+
+# Voice notes: 2 MB of browser Opus audio is several minutes, far more than
+# anyone needs to order suya. Whisper bills per minute, so this caps cost.
+MAX_AUDIO_BYTES = 2 * 1024 * 1024
+_MULTIPART_OVERHEAD = 16 * 1024
 
 from app.routes import router
 from app.audit_routes import router as audit_router
@@ -14,13 +28,39 @@ app = FastAPI(title="OrderBot API", version="1.0.0")
 app.state.limiter = limiter
 app.add_exception_handler(RateLimitExceeded, _rate_limit_exceeded_handler)
 
+def _allowed_origins() -> list[str]:
+    """ALLOWED_ORIGINS: comma-separated sites allowed to call this API from
+    a browser, e.g. "https://your-site.vercel.app,http://localhost:3000".
+    Unset falls back to "*" (the old behaviour) with a warning, so a deploy
+    before the variable is set cannot take the live site down."""
+    raw = os.getenv("ALLOWED_ORIGINS", "").strip()
+    if not raw:
+        print("WARNING: ALLOWED_ORIGINS is not set; CORS allows every origin.")
+        return ["*"]
+    return [o.strip().rstrip("/") for o in raw.split(",") if o.strip()]
+
+
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
+    allow_origins=_allowed_origins(),
     allow_credentials=False,
-    allow_methods=["*"],
-    allow_headers=["*"],
+    allow_methods=["GET", "POST", "PATCH"],
+    allow_headers=["Content-Type", "X-Admin-Key"],
 )
+
+@app.middleware("http")
+async def cap_audio_upload(request: Request, call_next):
+    """Refuse oversized voice uploads from the Content-Length header, before
+    the body is read. Requests with no length (chunked) are refused too,
+    since their size can't be known in advance. Browsers always send it."""
+    if request.method == "POST" and request.url.path == "/chat/transcribe":
+        length = request.headers.get("content-length", "")
+        if not length.isdigit():
+            return JSONResponse(status_code=411, content={"detail": "Upload size is required."})
+        if int(length) > MAX_AUDIO_BYTES + _MULTIPART_OVERHEAD:
+            return JSONResponse(status_code=413, content={"detail": "That voice note is too long. Please keep it under a minute or two."})
+    return await call_next(request)
+
 
 app.include_router(router)
 app.include_router(audit_router)
